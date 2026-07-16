@@ -4,3 +4,4 @@ ckpt/
 uv.lock
 .python-version
 **/__pycache__
+.DS_Store
