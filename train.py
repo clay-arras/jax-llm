@@ -1,83 +1,92 @@
+import os
+import pickle
+import time
+from functools import partial
+
 import jax
 import jax.numpy as jnp
-import pickle
+import numpy as np
 
-
-import time
-from model import (
-    AttentionHeadConfig,
-    MultiAttentionHead,
-    SelfAttentionHead,
-    FeedForward,
-    LayerNorm,
-    TransformerBlock,
-    Transformer,
-    CategoricalCrossEntropy,
-)
+from model import GPTConfig, init_params, loss_fn, param_count, flops_per_token
+from optim import adam_init, adam_update
 
 with open("data/data_small.txt", "r", encoding="utf-8") as f:
     raw = f.read()
-tok_to_char = list(sorted((set(raw))))
-char_to_tok = {v: i for i, v in enumerate(tok_to_char)}
-vocab_size = len(tok_to_char)
-tok_data = jnp.array([char_to_tok[k] for k in raw])
+chars = sorted(set(raw))
+char_to_tok = {c: i for i, c in enumerate(chars)}
+data = np.array([char_to_tok[c] for c in raw], dtype=np.int32)
+split = int(0.9 * len(data))
+train_data = jnp.array(data[:split])
+val_data = jnp.array(data[split:])
 
-config = AttentionHeadConfig(
-    context_size=64,
-    num_blocks=4,
-    vocab_size=vocab_size,
-    n_embd=128,
-    num_heads=4,
-    head_size=32,
-    channels=128,
-    dropout_rate=0.1,
+config = GPTConfig(
+    vocab_size=len(chars),
+    context_size=256,
+    n_layer=6,
+    n_head=6,
+    n_embd=384,
+    dropout=0.1,
 )
-B, T = 16, config.context_size  # T == context_size for training
-epochs = int(1e4)
+batch_size = 64
+steps = 5000
 learning_rate = 1e-3
+eval_every = 250
 
 
-slice = lambda data, st, sz: jax.lax.dynamic_slice(data, (st,), (sz,))
-pslice = jax.vmap(slice, in_axes=(None, 0, None))
+@partial(jax.jit, static_argnames=("split_len",))
+def get_batch(key, data, split_len):
+    starts = jax.random.randint(key, (batch_size,), 0, split_len - config.context_size - 1)
+    grab = lambda st: jax.lax.dynamic_slice(data, (st,), (config.context_size + 1,))
+    chunk = jax.vmap(grab)(starts)
+    return chunk[:, :-1], chunk[:, 1:]
 
 
-def get_batch(key, data):
-    cuts = jax.random.randint(key, (B), 0, len(data) - config.context_size - 1)
-    X = pslice(data, cuts, config.context_size)
-    X = jax.nn.one_hot(X, num_classes=config.vocab_size)
+@partial(jax.jit, donate_argnames=("params", "opt"))
+def train_step(params, opt, x, y, key):
+    loss, grads = jax.value_and_grad(partial(loss_fn, config))(params, x, y, key)
+    params, opt = adam_update(params, grads, opt, learning_rate)
+    return params, opt, loss
 
-    y = pslice(data, cuts + 1, config.context_size)
-    y = jax.nn.one_hot(y, num_classes=config.vocab_size)
-    return X, y
+
+@jax.jit
+def eval_step(params, x, y):
+    return loss_fn(config, params, x, y)
+
+
+def estimate_val_loss(params, key, iters=20):
+    losses = []
+    for i in range(iters):
+        x, y = get_batch(jax.random.fold_in(key, i), val_data, len(val_data))
+        losses.append(eval_step(params, x, y))
+    return float(jnp.mean(jnp.stack(losses)))
 
 
 def main() -> None:
-    key = jax.random.PRNGKey(42)
-
-    # TODO: gotta figure out better way :p
-    heads = MultiAttentionHead(config=config, head=SelfAttentionHead(config=config))
-    ff = FeedForward(config=config)
-    ln = LayerNorm(channels=config.n_embd)
-    block = TransformerBlock(config=config, ff=ff, ln=ln, head=heads)
-    gpt = Transformer(config=config, block=block, ln=ln, loss=CategoricalCrossEntropy())
-
-    params = gpt.init(key)
-    grad_apply = jax.value_and_grad(gpt.apply)
-
-    st = time.perf_counter()
-    for it in range(epochs):
-        _, key = jax.random.split(key, num=2)  # refresh key
-        X, y = get_batch(key, tok_data)
-        loss, grad = grad_apply(params, X, y, key)
-        if it % 100 == 0:
-            with open(f"ckpt/model-{it}.pickle", "wb") as file:
-                pickle.dump(params, file)
-            print(loss)
-        upd = jax.tree.map(lambda p, g: p - learning_rate * g, params, grad)
-        params = upd
-
-    ed = time.perf_counter()
-    print(ed - st)
+    key = jax.random.key(42)
+    params = init_params(config, key)
+    opt = adam_init(params)
+    print(f"model has {param_count(params) / 1e6:.2f}M params")
+    os.makedirs("ckpt", exist_ok=True)
+    tokens_per_step = batch_size * config.context_size
+    step_flops = flops_per_token(config, params, config.context_size) * tokens_per_step
+    last_it, last_time = 0, time.perf_counter()
+    for it in range(steps):
+        key, batch_key, drop_key = jax.random.split(key, 3)
+        x, y = get_batch(batch_key, train_data, split)
+        params, opt, loss = train_step(params, opt, x, y, drop_key)
+        if it % eval_every == 0 or it == steps - 1:
+            loss.block_until_ready()
+            dt = (time.perf_counter() - last_time) / max(it - last_it, 1)
+            val_loss = estimate_val_loss(params, jax.random.fold_in(key, it))
+            tps = tokens_per_step / dt
+            print(
+                f"step {it:5d}  train {float(loss):.4f}  val {val_loss:.4f}  "
+                f"{dt * 1e3:.1f} ms/step  {tps / 1e3:.0f}k tok/s  "
+                f"{step_flops / dt / 1e12:.1f} TFLOPS"
+            )
+            with open("ckpt/model.pickle", "wb") as f:
+                pickle.dump({"params": params, "config": config, "chars": chars}, f)
+            last_it, last_time = it, time.perf_counter()
 
 
 if __name__ == "__main__":

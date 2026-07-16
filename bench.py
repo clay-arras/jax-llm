@@ -69,6 +69,7 @@ def main() -> None:
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--vocab", type=int, default=65)
     ap.add_argument("--no-fused-attn", action="store_true")
+    ap.add_argument("--remat", action="store_true")
     args = ap.parse_args()
     print(f"device: {jax.devices()[0].device_kind}")
     matmul = measure_matmul_peak()
@@ -86,6 +87,7 @@ def main() -> None:
             vocab_size=args.vocab,
             context_size=args.ctx,
             fused_attn=not args.no_fused_attn,
+            remat=args.remat,
             **SIZES[name],
         )
         bs = args.batch or default_batches[name]

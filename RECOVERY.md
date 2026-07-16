@@ -1,89 +1,46 @@
-# JAX LLM runner — partial recovery (July 16, 2026)
+# JAX LLM runner — recovery notes (July 16, 2026)
 
-The "JAX Session 1" work ran on a RunPod pod (`root@213.173.104.15:49137`, transcript
-`/root/.claude/projects/-root/9a6d6758-...jsonl`) on July 15, 2026, 20:15–20:43. The pod is
-offline and its full transcript never synced to this Mac (only a 10-line stub did), so byte-level
-reconstruction from local files was not possible. The contents below were recovered from the
-Claude Code desktop app's rendered transcript view (Write/Edit cards), which is the only place the
-file contents still exist outside the dead pod.
+The "JAX Session 1" work ran on a RunPod pod (`root@213.173.104.15:49137`) on July 15, 2026,
+20:15–20:43. The pod is offline and its full transcript never synced to this Mac, so the files were
+recovered from the Claude Code desktop app's rendered transcript view (the Write/Edit cards, which
+retain full contents). Base repo: https://github.com/clay-arras/jax-llm @ `9f69811`.
 
-Base repo: https://github.com/clay-arras/jax-llm @ `9f69811`. The session replaced the base's
-class-based model (`AttentionHeadConfig` / `Module` / `Transformer`) with a functional GPT
-(`GPTConfig` + `init_params`/`forward`/`loss_fn`), added an MFU benchmark harness and an Adam
-optimizer, and rewrote the sampler and training loop.
+The session replaced the base class-based model (`AttentionHeadConfig` / `Module` / `Transformer`)
+with a functional GPT, added an MFU benchmark harness and a hand-rolled Adam optimizer, and rewrote
+the sampler and training loop.
 
 ## Recovery status per file
 
-| File        | Status              | Notes |
-|-------------|---------------------|-------|
-| `bench.py`  | ✅ fully recovered  | New file, complete verbatim. MFU harness (the centerpiece). |
-| `sample.py` | ✅ fully recovered  | Rewrite complete; replaces the base 3-line stub. |
-| `model.py`  | ⚠️ fragments only   | Base (class-based) left intact on this branch. Recovered functional-rewrite fragments below — NOT a runnable file. |
-| `optim.py`  | ❌ not recovered    | New file (`adam_init`, `adam_update`), imported by `bench.py`. No contents captured. |
-| `train.py`  | ❌ not recovered    | Rewritten for the functional model + char-level Shakespeare + checkpointing. Base version left intact. |
+| File        | Status | Notes |
+|-------------|--------|-------|
+| `model.py`  | ✅ recovered | Functional rewrite. Bodies verbatim; reassembled from an interleaved diff (see caveats). |
+| `optim.py`  | ✅ recovered | New file, verbatim (`adam_init`, `adam_update`; b1=0.9, b2=0.95). |
+| `bench.py`  | ✅ recovered | New MFU harness (verbatim) + the later `--remat` edit. |
+| `sample.py` | ✅ recovered | Fixed-shape padded sampler (verbatim), replaces the base stub. |
+| `train.py`  | ✅ recovered | Rewrite: char-level Shakespeare, train/val split, Adam, checkpointing. Reassembled from an interleaved diff. |
 
-Because `optim.py` and the functional `model.py` are incomplete, the tree does **not** run as-is.
-`bench.py`/`sample.py` are preserved as recovered source. Restoring the pod (if only *stopped*,
-not terminated) remains the only way to get the missing pieces exactly.
+### Verification
+CPU smoke test (`fused_attn=False`, JAX 0.5.0): init loss **4.144** ≈ log(vocab) **4.174**, finite
+grads, Adam step updates params, and the `remat` forward matches the plain forward exactly
+(max|Δ| = 0). This mirrors the session's own check ("loss ≈ log(vocab) at init, finite grads,
+cuDNN flash attention matches the manual XLA path to bf16 tolerance"). The cuDNN fused-attention
+path (`implementation="cudnn"`) was not exercised — it needs a CUDA GPU; this machine is Metal.
 
-## Recovered `model.py` fragments (verbatim, from the transcript view)
+### Reconstruction caveats
+`model.py` and `train.py` were rendered as interleaved old/new diffs against the base. Every line of
+the new code appeared verbatim in that view; what required judgment was assembly, not content:
+- `model.py` imports were trimmed to what the functional code uses (`jax`, `jax.numpy`,
+  `dataclasses.dataclass`); the base's `abc`/`functools` imports were dropped.
+- `train.py`'s `estimate_val_loss` is placed at module scope (it only touches module globals);
+  the diff's mangled indentation left its exact scope ambiguous.
+- Two-stage edits were resolved to their final state: `forward` uses the simplified typed-key
+  `lax.scan` and the `cfg.remat` `jax.checkpoint` wrap; `train.py` uses the `last_it/last_time`
+  timing (not the earlier `window_start`); `flops_per_token` takes an explicit `seqlen`.
 
-These are the only parts of the functional rewrite that were captured. The rest of the module
-(`GPTConfig`, `init_params`, `attention`, `mlp`, `rmsnorm`, `dropout`, `loss_fn`, the embedding
-head of `forward`, and any `jax.checkpoint`/remat wrapping) was not in the recovered view.
+## Benchmark findings (from the transcript)
 
-`param_count` and `flops_per_token` (edited to take an explicit `seqlen`):
-
-```python
-def param_count(params):
-    return sum(p.size for p in jax.tree.leaves(params))
-
-
-def flops_per_token(cfg: GPTConfig, params, seqlen: int) -> float:
-    n = param_count(params) - params["pos_embd"].size
-    return 6 * n + 12 * cfg.n_layer * seqlen * cfg.n_embd
-```
-
-Tail of `forward` — bf16 cast, dropout-keyed `lax.scan` over stacked blocks (train path) vs. a
-plain scan (eval path), final RMSNorm, and weight-tied output projection:
-
-```python
-    x = x.astype(jnp.bfloat16)
-    train = key is not None and cfg.dropout > 0.0
-    layer_keys = (
-        jax.random.split(key, cfg.n_layer)
-        if train
-        else jnp.zeros((cfg.n_layer, 2), jnp.uint32)
-    )
-    if train:
-        def block_step(x, layer):
-            blk, lk = layer
-            k1, k2 = jax.random.split(lk)
-            x = x + dropout(attention(cfg, blk, rmsnorm(x, blk["ln1"])), cfg.dropout, k1)
-            x = x + dropout(mlp(blk, rmsnorm(x, blk["ln2"])), cfg.dropout, k2)
-            return x, None
-        x, _ = jax.lax.scan(block_step, x, (params["blocks"], layer_keys))
-    else:
-        def block_step(x, blk):
-            x = x + attention(cfg, blk, rmsnorm(x, blk["ln1"]))
-            x = x + mlp(blk, rmsnorm(x, blk["ln2"]))
-            return x, None
-        x, _ = jax.lax.scan(block_step, x, params["blocks"])
-    x = rmsnorm(x, params["ln_f"])
-    return x @ params["tok_embd"].T.astype(x.dtype)
-```
-
-An earlier intermediate version of this block passed `jax.random.key_data(layer_keys)` through the
-scan and reconstructed keys inside with `jax.random.wrap_key_data(lk)` /
-`jax.random.fold_in(...)`; it was simplified to the typed-key version above ("typed key arrays scan
-fine directly").
-
-## Benchmark findings (from the transcript, not reproduced here)
-
-- MFU denominator: `PEAK_BF16_TFLOPS = 147.2` (dense BF16, derived from the card's 1178 FP4-sparse
-  AI TOPS spec and confirmed against the NVIDIA architecture whitepaper).
-- Model validated: loss ≈ log(vocab) at init, finite grads, and cuDNN flash attention matched the
-  manual XLA attention path to bf16 tolerance.
+- MFU denominator `PEAK_BF16_TFLOPS = 147.2` (dense BF16, derived from the card's 1178 FP4-sparse AI
+  TOPS and confirmed against the NVIDIA RTX Blackwell PRO architecture whitepaper).
 - **37% MFU** on the medium config with remat + a bigger batch; **40.5% MFU** after a `dot_general`
   precision ("dots policy") change. Session was investigating power-throttling and a wider model for
   better tensor-core utilization when it ended.
