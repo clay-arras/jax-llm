@@ -20,7 +20,9 @@ def init_params(cfg: GPTConfig, key) -> dict:
     d = cfg.n_embd
 
     def dense(k, fan_in, fan_out):
-        return jax.random.normal(k, (fan_in, fan_out)) * jnp.sqrt(2.0 / (fan_in + fan_out))
+        return jax.random.normal(k, (fan_in, fan_out)) * jnp.sqrt(
+            2.0 / (fan_in + fan_out)
+        )
 
     def init_block(k):
         k1, k2, k3, k4 = jax.random.split(k, 4)
@@ -57,7 +59,9 @@ def attention(cfg: GPTConfig, blk, x):
     k = k.reshape(B, T, cfg.n_head, hd)
     v = v.reshape(B, T, cfg.n_head, hd)
     if cfg.fused_attn:
-        y = jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation="cudnn")
+        y = jax.nn.dot_product_attention(
+            q, k, v, is_causal=True, implementation="cudnn"
+        )
     else:
         q, k, v = (t.transpose(0, 2, 1, 3) for t in (q, k, v))
         att = (q @ k.mT).astype(jnp.float32) / jnp.sqrt(hd)
@@ -85,23 +89,31 @@ def forward(cfg: GPTConfig, params, tokens, key=None) -> jax.Array:
     x = x.astype(jnp.bfloat16)
     train = key is not None and cfg.dropout > 0.0
     layer_keys = (
-        jax.random.split(key, cfg.n_layer) if train else jnp.zeros((cfg.n_layer, 2), jnp.uint32)
+        jax.random.split(key, cfg.n_layer)
+        if train
+        else jnp.zeros((cfg.n_layer, 2), jnp.uint32)
     )
     if train:
+
         def block_step(x, layer):
             blk, lk = layer
             k1, k2 = jax.random.split(lk)
-            x = x + dropout(attention(cfg, blk, rmsnorm(x, blk["ln1"])), cfg.dropout, k1)
+            x = x + dropout(
+                attention(cfg, blk, rmsnorm(x, blk["ln1"])), cfg.dropout, k1
+            )
             x = x + dropout(mlp(blk, rmsnorm(x, blk["ln2"])), cfg.dropout, k2)
             return x, None
+
         if cfg.remat:
             block_step = jax.checkpoint(block_step)
         x, _ = jax.lax.scan(block_step, x, (params["blocks"], layer_keys))
     else:
+
         def block_step(x, blk):
             x = x + attention(cfg, blk, rmsnorm(x, blk["ln1"]))
             x = x + mlp(blk, rmsnorm(x, blk["ln2"]))
             return x, None
+
         if cfg.remat:
             block_step = jax.checkpoint(block_step)
         x, _ = jax.lax.scan(block_step, x, params["blocks"])
