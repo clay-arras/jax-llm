@@ -17,6 +17,8 @@ class AttentionHeadConfig:
     head_size: int
     channels: int
     dropout_rate: float = 0.1
+    fused_attention: bool = True
+    remat: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,29 +74,49 @@ class MultiAttentionHead(Module):
     def init(self, key) -> dict:
         cf = self.config
         k1, *head_keys = jax.random.split(key, num=1 + cf.num_heads)
+        heads = [self.head.init(hk) for hk in head_keys]
         xavier_proj = jnp.sqrt(2.0 / (cf.num_heads * cf.head_size + cf.n_embd))
         return {
             "proj": jax.random.normal(k1, (cf.num_heads * cf.head_size, cf.n_embd))
             * xavier_proj,
-            "modules": [self.head.init(hk) for hk in head_keys],
+            "qkv": jnp.concatenate(
+                [
+                    jnp.concatenate([head[name] for head in heads], axis=-1)
+                    for name in ("Q", "K", "V")
+                ],
+                axis=-1,
+            ),
         }
 
     def apply(self, params, x: jax.Array, key) -> jax.Array:
         cf = self.config
         B, T, C = x.shape
-        k_drop, *head_keys = jax.random.split(key, num=1 + cf.num_heads)
+        qkv = x.astype(jnp.bfloat16) @ params["qkv"].astype(jnp.bfloat16)
+        q, k, v = jnp.split(qkv, 3, axis=-1)
+        shape = (B, T, cf.num_heads, cf.head_size)
+        q, k, v = (a.reshape(shape) for a in (q, k, v))
 
-        out = jnp.concatenate(
-            [
-                self.head.apply(pr, x, hk)
-                for pr, hk in zip(params["modules"], head_keys)
-            ],
-            axis=-1,
-        )  # (B, T, head_size * num_heads)
-        drop_mask = jax.random.uniform(k_drop, out.shape) > cf.dropout_rate
-        out = out * drop_mask / (1 - cf.dropout_rate)
-        out = out @ params["proj"]  # (B, T, n_embd)
-        return out
+        if cf.fused_attention:
+            out = jax.nn.dot_product_attention(
+                q,
+                k,
+                v,
+                is_causal=True,
+                implementation="cudnn",
+            )
+        else:
+            q, k, v = (a.transpose(0, 2, 1, 3) for a in (q, k, v))
+            weights = (q @ k.mT).astype(jnp.float32) / jnp.sqrt(cf.head_size)
+            causal = jnp.tril(jnp.ones((T, T), dtype=bool))
+            weights = jnp.where(causal, weights, -jnp.inf)
+            weights = jax.nn.softmax(weights, axis=-1).astype(x.dtype)
+            out = (weights @ v).transpose(0, 2, 1, 3)
+
+        out = out.reshape(B, T, C)
+        if cf.dropout_rate > 0:
+            drop_mask = jax.random.uniform(key, out.shape) > cf.dropout_rate
+            out = out * drop_mask / (1 - cf.dropout_rate)
+        return out @ params["proj"].astype(out.dtype)
 
 
 class FeedForward(Module):
@@ -114,11 +136,13 @@ class FeedForward(Module):
         B, T, n_embd = x.shape
         assert self.config.n_embd == n_embd
 
-        x = x @ params["fc"]
+        x = x.astype(jnp.bfloat16) @ params["fc"].astype(jnp.bfloat16)
         x = jax.nn.gelu(x)
-        x = x @ params["proj"]
-        drop_mask = jax.random.uniform(key, x.shape) > self.config.dropout_rate
-        return x * drop_mask / (1 - self.config.dropout_rate)  # (B, T, n_embd)
+        x = x @ params["proj"].astype(x.dtype)
+        if self.config.dropout_rate > 0:
+            drop_mask = jax.random.uniform(key, x.shape) > self.config.dropout_rate
+            x = x * drop_mask / (1 - self.config.dropout_rate)
+        return x  # (B, T, n_embd)
 
 
 class LayerNorm(Module):
@@ -171,7 +195,7 @@ class CategoricalCrossEntropy(Module):
     def apply(self, x: jax.Array, y: jax.Array) -> jax.Array:
         B, T, vocab_size = x.shape
         # y is shape (B, T, vocab_size), we have one example for each [0, T] group
-        x = jax.nn.log_softmax(x, axis=-1)
+        x = jax.nn.log_softmax(x.astype(jnp.float32), axis=-1)
 
         # TODO: not sure if this is good
         # if t is zero, then it clamps to -1e2 because log(0) is NaN
@@ -209,13 +233,16 @@ class Transformer(Module):
         # NOTE: because we're doing matmul instead of lookup, need to one-hot
         # encode matrices
         posits = jnp.eye(T, cf.context_size) @ params["pos_embd"]  # (T, n_embd)
-        tokits = x @ params["tok_embd"]  # (B, T, n_embd)
+        tokits = x.astype(jnp.bfloat16) @ params["tok_embd"].astype(jnp.bfloat16)
         x = posits + tokits
         assert x.shape == (B, T, cf.n_embd)
 
+        apply_block = self.block.apply
+        if cf.remat:
+            apply_block = jax.checkpoint(apply_block)
         block_keys = jax.random.split(key, num=cf.num_blocks)
         for block_param, bkey in zip(params["blocks"], block_keys):
-            x = self.block.apply(block_param, x, bkey)
+            x = apply_block(block_param, x, bkey)
         x = self.ln.apply(params["ln_last"], x)
-        x = x @ params["proj"]
+        x = x.astype(jnp.bfloat16) @ params["proj"].astype(jnp.bfloat16)
         return self.loss.apply(x, y)
