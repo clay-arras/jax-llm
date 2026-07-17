@@ -28,7 +28,7 @@ config = GPTConfig(
     dropout=0.1,
 )
 batch_size = 64
-steps = 5000
+steps = 1501
 learning_rate = 1e-3
 eval_every = 250
 
@@ -69,6 +69,7 @@ def main() -> None:
     os.makedirs("ckpt", exist_ok=True)
     tokens_per_step = batch_size * config.context_size
     step_flops = flops_per_token(config, params, config.context_size) * tokens_per_step
+    train_start = time.perf_counter()
     last_it, last_time = 0, time.perf_counter()
     for it in range(steps):
         key, batch_key, drop_key = jax.random.split(key, 3)
@@ -78,16 +79,18 @@ def main() -> None:
             loss.block_until_ready()
             dt = (time.perf_counter() - last_time) / max(it - last_it, 1)
             val_loss = estimate_val_loss(params, jax.random.fold_in(key, it))
+            val_bpc = val_loss / np.log(2)
             tps = tokens_per_step / dt
             print(
-                f"step {it:5d}  train {float(loss):.4f}  val {val_loss:.4f}  "
+                f"step {it:5d}  train {float(loss):.4f}  val {val_bpc:.3f} bpc  "
                 f"{dt * 1e3:.1f} ms/step  {tps / 1e3:.0f}k tok/s  "
                 f"{step_flops / dt / 1e12:.1f} TFLOPS"
             )
             with open("ckpt/model.pickle", "wb") as f:
-                pickle.dump({"params": params, "config": config, "chars": chars}, f)
+                pickle.dump({"params": jax.device_get(params), "config": config, "chars": chars}, f)
             last_it, last_time = it, time.perf_counter()
 
+    print(f"finished in {(time.perf_counter() - train_start) / 60:.2f} minutes")
 
 if __name__ == "__main__":
     main()
